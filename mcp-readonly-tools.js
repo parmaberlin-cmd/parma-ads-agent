@@ -12,8 +12,13 @@ const DEFINITIONS = [
   }],
 ];
 
-function listTools() {
-  return DEFINITIONS.map(([name, description, properties]) => ({
+const PERFORMANCE_REPORT = 'parma_ads_ga4_report';
+
+function listTools({ performanceReport = false } = {}) {
+  const definitions = performanceReport ? [...DEFINITIONS, [PERFORMANCE_REPORT,
+    'Compare Google Ads campaigns and aggregate GA4 sessions across two equal periods',
+    { days: { type: 'integer', minimum: 1, maximum: 30, default: 14 } }]] : DEFINITIONS;
+  return definitions.map(([name, description, properties]) => ({
     name, description,
     inputSchema: {
       type: 'object', properties: structuredClone(properties), additionalProperties: false,
@@ -30,6 +35,11 @@ function failure(code) {
 
 function target(name, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  if (name === PERFORMANCE_REPORT) {
+    const days = args.days === undefined ? 14 : args.days;
+    if (Object.keys(args).some(key => key !== 'days') || !Number.isInteger(days) || days < 1 || days > 30) return null;
+    return { path: '/tools/report/ads-ga4', query: { days } };
+  }
   if (name === 'parma_campaign_intelligence') {
     if (Object.keys(args).some(key => !['campaign_id', 'days', 'read_mode'].includes(key))) return null;
     const days = args.days === undefined ? 30 : args.days;
@@ -99,4 +109,4 @@ function createReadOnlyTools({ authorize, read, knownSecrets = [] } = {}) {
   };
 }
 
-module.exports = { createReadOnlyTools, listTools };
+module.exports = { createReadOnlyTools, listTools, PERFORMANCE_REPORT };

@@ -10,6 +10,7 @@ const {
 } = require("./google-campaign-intelligence-route");
 const { installPersonalOsHandoffRoute } = require("./personal-os-handoff-route");
 const { installPersonalOsStep3Routes } = require("./personal-os-step3-route");
+const { installAdsGa4PerformanceReport } = require("./ads-ga4-performance-report");
 const {
   DEFAULT_GOOGLE_TIMEZONE,
   getGoogleDateRange,
@@ -153,6 +154,7 @@ function requireApiKey(req, res, next) {
 
 installPersonalOsHandoffRoute({ app, requireApiKey });
 installPersonalOsStep3Routes({ app, requireApiKey });
+installAdsGa4PerformanceReport({ app, requireApiKey });
 
 function disableAdWrites(req, res) {
   return res.status(403).json({

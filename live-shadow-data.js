@@ -56,7 +56,7 @@ function normalizePrimaryStatusReasons(value) {
   return value.map((item) => String(item)).slice(0, 8);
 }
 
-async function collectGoogleShadowData({env=process.env,days=30,now=new Date(),startDate=null,endDate=null,includeSearchIntelligence=true}={}) {
+async function collectGoogleShadowData({env=process.env,days=30,now=new Date(),startDate=null,endDate=null,includeSearchIntelligence=true,includeRemoved=false}={}) {
   const collectedAt = now.toISOString();
   if(!googleConfigured(env)) return {access_ok:false,configuration_complete:false,collected_at:collectedAt,error:"google_configuration_incomplete",campaigns:[],totals:null,search_terms:[],keywords:[],search_intelligence_ok:false};
   const customer=buildGoogleCustomer(env);
@@ -64,7 +64,8 @@ async function collectGoogleShadowData({env=process.env,days=30,now=new Date(),s
   const start=startDate||fallback.start;
   const end=endDate||fallback.end;
   try {
-    const rows=await customer.query(`SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign_budget.amount_micros, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.average_cpc, metrics.conversions, metrics.conversions_value, metrics.search_impression_share, metrics.search_budget_lost_impression_share, metrics.search_rank_lost_impression_share FROM campaign WHERE campaign.status != 'REMOVED' AND segments.date BETWEEN '${start}' AND '${end}'`);
+    const statusFilter = includeRemoved ? "campaign.status IN ('ENABLED', 'PAUSED', 'REMOVED')" : "campaign.status != 'REMOVED'";
+    const rows=await customer.query(`SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign_budget.amount_micros, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.average_cpc, metrics.conversions, metrics.conversions_value, metrics.search_impression_share, metrics.search_budget_lost_impression_share, metrics.search_rank_lost_impression_share FROM campaign WHERE ${statusFilter} AND segments.date BETWEEN '${start}' AND '${end}'`);
     const campaigns=(rows||[]).map(row=>({
       campaign_id:String(row.campaign.id),campaign_name:row.campaign.name,status:row.campaign.status,
       primary_status:row.campaign.primary_status||null,primary_status_reasons:normalizePrimaryStatusReasons(row.campaign.primary_status_reasons),
