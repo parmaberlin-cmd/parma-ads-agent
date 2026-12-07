@@ -8,7 +8,7 @@ const { mcpAuthRouter, createOAuthMetadata } = require('@modelcontextprotocol/sd
 const { requireBearerAuth } = require('@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js');
 const { z } = require('zod');
 const { apiKeysMatch } = require('./api-key-auth');
-const { createReadOnlyTools, listTools } = require('./mcp-readonly-tools');
+const { createReadOnlyTools, listTools, PERFORMANCE_REPORT } = require('./mcp-readonly-tools');
 const { ParmaOAuthProvider, COOKIE, COOKIE_OPTIONS } = require('./mcp-oauth-provider');
 const { FileTokenStore } = require('./mcp-auth-store');
 
@@ -35,6 +35,7 @@ function configuration(env) {
     googleClientId: env.PARMA_MCP_GOOGLE_CLIENT_ID, googleClientSecret: env.PARMA_MCP_GOOGLE_CLIENT_SECRET,
     googleCallback: `${origin.origin}/mcp/oauth/google/callback`, stateDir: env.PARMA_MCP_STATE_DIR,
     storeKey: env.PARMA_MCP_STORE_KEY, port, apiKey: env.PARMA_AGENT_API_KEY,
+    performanceReportEnabled: env.PARMA_MCP_ADS_GA4_REPORT_ENABLED === 'true',
   };
 }
 
@@ -43,6 +44,8 @@ const allowedRoots = {
     'writes_allowed', 'data_quality', 'source_health', 'source_diagnostics', 'tracking', 'funnel',
     'conversion_integrity', 'history', 'promotion', 'anomalies', 'primary_priorities'],
   '/tools/google/test': ['success', 'connected', 'account'],
+  '/tools/report/ads-ga4': ['success', 'status', 'timezone', 'ga4_timezone_aligned', 'periods',
+    'booking_event_trust', 'real_bookings', 'seated_tables', 'attributable_revenue', 'writes_allowed', 'spend_allowed'],
   intelligence: ['success', 'source', 'mode', 'reader_version', 'campaign_id', 'period_days', 'date_range',
     'requested_period_days', 'read_mode', 'exact_date_range', 'configured_state', 'observed_performance',
     'inferred_diagnosis', 'overview', 'ad_groups', 'search_terms', 'keywords', 'devices', 'hours', 'geography',
@@ -51,6 +54,7 @@ const allowedRoots = {
 function createLocalReader(config, client = axios) {
   return async ({ method, path: endpoint, query }) => {
     const intelligence = /^\/tools\/google\/campaign\/\d{1,20}\/intelligence$/.test(endpoint);
+    const performanceReport = endpoint === '/tools/report/ads-ga4';
     if (method !== 'GET' || (!intelligence && !Object.hasOwn(allowedRoots, endpoint)) ||
         !query || typeof query !== 'object' || Array.isArray(query)) throw new Error('read_not_allowed');
     const queryKeys = Object.keys(query);
@@ -60,6 +64,9 @@ function createLocalReader(config, client = axios) {
           (query.read_mode !== undefined && !['historical', 'today_intraday'].includes(query.read_mode))) {
         throw new Error('read_not_allowed');
       }
+    } else if (performanceReport) {
+      if (config.performanceReportEnabled !== true || queryKeys.length !== 1 ||
+          !Number.isInteger(query.days) || query.days < 1 || query.days > 30) throw new Error('read_not_allowed');
     } else if (queryKeys.length) {
       throw new Error('read_not_allowed');
     }
@@ -102,9 +109,10 @@ function installMcp(app, { env = process.env, store, google, read, now } = {}) {
   const knownSecrets = Object.entries(env).filter(([key, value]) =>
     /TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL|STORE_KEY/i.test(key) && typeof value === 'string' && value.length > 0).map(([, value]) => value);
   const tools = createReadOnlyTools({ read: read || createLocalReader(config), knownSecrets,
-    authorize: async auth => {
+    authorize: async (auth, { tool }) => {
       if (!auth?.token) return false;
       const verified = await provider.verifyAccessToken(auth.token);
+      if (tool === PERFORMANCE_REPORT && (!config.performanceReportEnabled || verified.extra.performanceReport !== true)) return false;
       return verified.resource.href === config.resource && verified.clientId === config.clientId;
     },
   });
@@ -155,7 +163,7 @@ function installMcp(app, { env = process.env, store, google, read, now } = {}) {
   router.get('/mcp/oauth/google/callback', async (req, res) => {
     try {
       const state = req.query.state;
-      const { csrf } = await provider.finishGoogle({ state, cookie: cookieValue(req), code: req.query.code });
+      const { csrf, offerPerformanceReport } = await provider.finishGoogle({ state, cookie: cookieValue(req), code: req.query.code });
       // Form POSTs under no-referrer can send Origin: null. Preserve the
       // origin without disclosing the callback path, code or state in Referer.
       // Keep the strict Origin, cookie and CSRF checks on the receiving route.
@@ -165,6 +173,7 @@ function installMcp(app, { env = process.env, store, google, read, now } = {}) {
         <h1>Collega ChatGPT a Parma Agent</h1><p>Consenti esclusivamente la lettura di diagnostica e dati Google Ads.
         Nessuna modifica a campagne, budget o spesa.</p><form method="post" action="/mcp/oauth/consent">
         <input type="hidden" name="state" value="${state}"><input type="hidden" name="csrf" value="${csrf}">
+        ${offerPerformanceReport ? '<label><input type="checkbox" name="performance_report" value="yes"> Consenti anche il report comparativo con campagne Google Ads e sessioni aggregate di Google Analytics 4.</label>' : ''}
         <button name="decision" value="allow">Consenti lettura</button><button name="decision" value="deny">Annulla</button></form></html>`);
     } catch { res.status(400).json({ error: 'google_identity_or_session_invalid' }); }
   });
@@ -172,7 +181,7 @@ function installMcp(app, { env = process.env, store, google, read, now } = {}) {
     try {
       if (req.headers.origin !== config.origin || !['allow', 'deny'].includes(req.body?.decision)) throw new Error('invalid');
       const destination = provider.consent({ state: req.body.state, csrf: req.body.csrf,
-        cookie: cookieValue(req), approved: req.body.decision === 'allow' });
+        cookie: cookieValue(req), approved: req.body.decision === 'allow', performanceReport: req.body.performance_report === 'yes' });
       const { maxAge, ...clearOptions } = COOKIE_OPTIONS;
       res.clearCookie(COOKIE, clearOptions);
       res.redirect(destination);
@@ -186,14 +195,17 @@ function installMcp(app, { env = process.env, store, google, read, now } = {}) {
     if (Buffer.byteLength(JSON.stringify(req.body || {})) > 32768) return res.status(413).json({ error: 'body_too_large' });
     active++;
     const server = new McpServer({ name: 'parma-readonly', version: '0.1.0' });
-    for (const definition of listTools()) {
+    const performanceReport = config.performanceReportEnabled && req.auth.extra?.performanceReport === true;
+    for (const definition of listTools({ performanceReport })) {
       const inputSchema = definition.name === 'parma_campaign_intelligence'
         ? z.object({
           campaign_id: z.string().regex(/^\d{1,20}$/),
           days: z.number().int().min(0).max(90).optional(),
           read_mode: z.enum(['historical', 'today_intraday']).optional(),
         }).strict()
-        : z.object({}).strict();
+        : definition.name === PERFORMANCE_REPORT
+          ? z.object({ days: z.number().int().min(1).max(30).optional() }).strict()
+          : z.object({}).strict();
       server.registerTool(definition.name, { description: definition.description, annotations: definition.annotations, inputSchema },
         async args => tools.callTool(definition.name, args, req.auth));
     }

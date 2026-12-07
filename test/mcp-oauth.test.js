@@ -21,9 +21,9 @@ function environment(directory = '/data/mcp-auth') {
     PARMA_MCP_SINGLE_REPLICA_CONFIRMED: 'true', PORT: '3000',
   };
 }
-function fixture() {
+function fixture(performanceReport = false) {
   let state = { version: 1, tokens: {} }, time = Date.now(), googleParams;
-  const config = configuration(environment());
+  const config = configuration({ ...environment(), PARMA_MCP_ADS_GA4_REPORT_ENABLED: String(performanceReport) });
   const store = { snapshot: () => structuredClone(state), save: next => { state = structuredClone(next); } };
   let identityOverrides = {};
   const google = {
@@ -44,10 +44,10 @@ function fixture() {
     });
     return { state: googleParams.state, cookie, code: 'mock-google-code' };
   }
-  async function grant() {
+  async function grant(performanceReport = false) {
     const flow = await begin();
     const { csrf } = await provider.finishGoogle(flow);
-    const url = new URL(provider.consent({ ...flow, csrf, approved: true }));
+    const url = new URL(provider.consent({ ...flow, csrf, approved: true, performanceReport }));
     assert.equal(url.searchParams.get('state'), 'chatgpt-state');
     assert.equal(url.searchParams.get('iss'), config.issuer);
     return url.searchParams.get('code');
@@ -82,6 +82,15 @@ test('owner sign-in, consent and single-use authorization code produce resource-
   await assert.rejects(() => f.exchange(code));
   assert.ok(!JSON.stringify(f.store.snapshot()).includes(tokens.access_token));
   assert.ok(!JSON.stringify(f.store.snapshot()).includes(tokens.refresh_token));
+});
+
+test('GA4 report access requires the optional consent and survives refresh without expanding old grants', async () => {
+  const disabled = fixture(), enabled = fixture(true);
+  for (const [f, consent, expected] of [[disabled, true, false], [enabled, false, false], [enabled, true, true]]) {
+    const tokens = await f.exchange(await f.grant(consent));
+    const rotated = await f.provider.exchangeRefreshToken(f.client, tokens.refresh_token, ['parma.read'], new URL(f.config.resource));
+    assert.equal((await f.provider.verifyAccessToken(rotated.access_token)).extra.performanceReport, expected);
+  }
 });
 
 for (const identity of [{ email: 'someone-else@example.com' }, { email_verified: false },
@@ -220,9 +229,9 @@ test('concurrent store handles cannot overwrite a newer token rotation', t => {
   assert.deepEqual(second.snapshot(), first.snapshot());
 });
 
-async function httpFixture(t, enabled = true) {
+async function httpFixture(t, enabled = true, performanceReport = false) {
   const f = fixture(), app = express();
-  const mounted = installMcp(app, { env: enabled ? environment() : {}, store: f.store, google: f.google,
+  const mounted = installMcp(app, { env: enabled ? { ...environment(), PARMA_MCP_ADS_GA4_REPORT_ENABLED: String(performanceReport) } : {}, store: f.store, google: f.google,
     read: async () => ({ success: true, clicks: 7 }) });
   app.use((req, res) => res.status(404).end());
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
@@ -271,7 +280,7 @@ test('OAuth metadata is discoverable and unauthenticated MCP is challenged', asy
   assert.equal(destination.searchParams.get('state'), 'preserved-state');
 });
 test('consent page preserves form Origin without disclosing callback query; rejects unsafe submissions', async t => {
-  const f = await httpFixture(t), provider = f.mounted.provider;
+  const f = await httpFixture(t, true, true), provider = f.mounted.provider;
   let flowCookie, googleState;
   const original = f.google.generateAuthUrl;
   f.google.generateAuthUrl = params => { googleState = params.state; return original(params); };
@@ -285,7 +294,9 @@ test('consent page preserves form Origin without disclosing callback query; reje
   assert.equal(page.status, 200);
   assert.equal(page.headers.get('referrer-policy'), 'strict-origin');
   assert.match(page.headers.get('content-security-policy'), /form-action 'self'/);
-  const csrf = (await page.text()).match(/name="csrf" value="([^"]+)"/)[1];
+  const html = await page.text();
+  assert.match(html, /<input type="checkbox" name="performance_report" value="yes">/);
+  const csrf = html.match(/name="csrf" value="([^"]+)"/)[1];
   const submit = (requestOrigin, overrides = {}, cookie = flowCookie) => f.request('/mcp/oauth/consent', {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded',
       ...(requestOrigin === undefined ? {} : { origin: requestOrigin }), cookie: `${COOKIE}=${cookie}` },
@@ -295,10 +306,13 @@ test('consent page preserves form Origin without disclosing callback query; reje
   for (const bad of [undefined, 'https://chatgpt.com']) assert.equal((await submit(bad)).status, 400);
   assert.equal((await submit(origin, { csrf: 'invalid' })).status, 400);
   assert.equal((await submit(origin, {}, 'wrong-cookie')).status, 400);
-  const accepted = await submit(origin);
+  const accepted = await submit(origin, { performance_report: 'yes' });
   assert.equal(accepted.status, 302);
   assert.equal(new URL(accepted.headers.get('location')).origin, 'https://chatgpt.com');
   assert.equal(accepted.headers.get('referrer-policy'), 'no-referrer');
+  const code = new URL(accepted.headers.get('location')).searchParams.get('code');
+  const tokens = await provider.exchangeAuthorizationCode(f.client, code, undefined, f.config.redirectUri, new URL(f.config.resource));
+  assert.equal((await provider.verifyAccessToken(tokens.access_token)).extra.performanceReport, true);
   assert.equal((await submit(origin)).status, 400);
 });
 test('real SDK transport initializes, lists and calls only read tools', async t => {
@@ -319,6 +333,23 @@ test('real SDK transport initializes, lists and calls only read tools', async t 
   assert.equal(called.result.structuredContent.data.clicks, 7);
   const rejected = await rpc('tools/call', { name: 'pause_campaign', arguments: {} });
   assert.ok(rejected.error || rejected.result?.isError);
+});
+
+test('SDK lists and calls the new report only for a grant with report consent', async t => {
+  const f = await httpFixture(t, true, true);
+  const provider = f.mounted.provider;
+  for (const performanceReport of [false, true]) {
+    const tokens = provider.issue({ subject: 'owner-subject', family: `family-${performanceReport}`,
+      familyExpires: Date.now() + 86400000, performanceReport });
+    const rpc = async (method, params = {}) => (await f.request('/mcp', { method: 'POST', headers: {
+      authorization: `Bearer ${tokens.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+    }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json();
+    const listed = await rpc('tools/list');
+    assert.equal(listed.result.tools.some(tool => tool.name === 'parma_ads_ga4_report'), performanceReport);
+    const result = await rpc('tools/call', { name: 'parma_ads_ga4_report', arguments: { days: 14 } });
+    if (performanceReport) assert.equal(result.result.structuredContent.data.clicks, 7);
+    else assert.ok(result.error || result.result?.isError);
+  }
 });
 test('SDK token endpoint validates client secret and PKCE before issuing tokens', async t => {
   const f = await httpFixture(t), provider = f.mounted.provider;

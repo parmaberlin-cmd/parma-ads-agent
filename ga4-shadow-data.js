@@ -111,4 +111,4 @@ async function collectGa4ShadowData({ env = process.env, days = 30, now = new Da
   }
 }
 
-module.exports={ga4Configured,collectGa4ShadowData,parseGa4Date,runBookingQualityReport,runBookingSourceReport,classifyBookingSource,DEFAULT_FUNNEL_EVENTS};
+module.exports={ga4Configured,getGoogleAccessToken,collectGa4ShadowData,parseGa4Date,runBookingQualityReport,runBookingSourceReport,classifyBookingSource,DEFAULT_FUNNEL_EVENTS};

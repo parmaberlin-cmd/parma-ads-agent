@@ -52,6 +52,7 @@ class ParmaOAuthProvider {
       state: params.state, redirectUri: params.redirectUri, clientId: client.client_id,
       codeChallenge: params.codeChallenge, resource: params.resource.href,
       cookieHash: hash(cookie), nonce, verifier, stage: 'google', expires: this.now() + 600000,
+      offerPerformanceReport: this.config.performanceReportEnabled === true,
     });
     res.cookie(COOKIE, cookie, COOKIE_OPTIONS);
     res.redirect(this.google.generateAuthUrl({
@@ -86,13 +87,13 @@ class ParmaOAuthProvider {
       row.stage = 'consent';
       delete row.verifier;
       delete row.nonce;
-      return { csrf: row.csrf };
+      return { csrf: row.csrf, offerPerformanceReport: row.offerPerformanceReport === true };
     } catch {
       this.pending.delete(hash(state));
       throw new InvalidGrantError('Owner identity verification failed');
     }
   }
-  consent({ state, cookie, csrf, approved }) {
+  consent({ state, cookie, csrf, approved, performanceReport = false }) {
     const row = this.flow(state, cookie, 'consent');
     if (!credential(csrf) || row.csrf !== csrf) throw new InvalidGrantError('Invalid consent');
     this.pending.delete(hash(state));
@@ -101,7 +102,8 @@ class ParmaOAuthProvider {
     destination.searchParams.set('iss', this.config.issuer);
     if (!approved) { destination.searchParams.set('error', 'access_denied'); return destination.href; }
     const code = opaque();
-    this.codes.set(hash(code), { ...row, expires: this.now() + 60000 });
+    this.codes.set(hash(code), { ...row, performanceReport: row.offerPerformanceReport === true && performanceReport === true,
+      expires: this.now() + 60000 });
     destination.searchParams.set('code', code);
     return destination.href;
   }
@@ -119,7 +121,8 @@ class ParmaOAuthProvider {
     this.checkResource(resource);
     if (redirectUri !== row.redirectUri) throw new InvalidGrantError('Invalid grant');
     this.codes.delete(hash(code));
-    return this.issue({ subject: row.subject, family: opaque(), familyExpires: this.now() + 30 * 86400000 });
+    return this.issue({ subject: row.subject, family: opaque(), familyExpires: this.now() + 30 * 86400000,
+      performanceReport: row.performanceReport === true });
   }
   validRecord(row, type) {
     return row && row.type === type && row.expires > this.now() &&
@@ -127,12 +130,12 @@ class ParmaOAuthProvider {
       row.resource === this.config.resource && row.issuer === this.config.issuer && row.scope === 'parma.read' &&
       typeof row.subject === 'string' && row.subject.length > 0;
   }
-  issue({ subject, family, familyExpires }, state = this.store.snapshot()) {
+  issue({ subject, family, familyExpires, performanceReport }, state = this.store.snapshot()) {
     for (const [key, row] of Object.entries(state.tokens)) if (row.expires <= this.now()) delete state.tokens[key];
     if (Object.keys(state.tokens).length > 2000) throw new InvalidGrantError('Authorization capacity reached');
     const access = opaque(), refresh = opaque();
     const common = { subject, family, familyExpires, clientId: this.config.clientId, ownerEmail: this.config.ownerEmail,
-      resource: this.config.resource, issuer: this.config.issuer, scope: 'parma.read' };
+      resource: this.config.resource, issuer: this.config.issuer, scope: 'parma.read', performanceReport: performanceReport === true };
     state.tokens[hash(access)] = { ...common, type: 'access', expires: Math.min(this.now() + 3600000, familyExpires) };
     state.tokens[hash(refresh)] = { ...common, type: 'refresh', expires: familyExpires, used: false };
     this.store.save(state); // Persist before returning tokens; failure never grants access.
@@ -161,7 +164,7 @@ class ParmaOAuthProvider {
     const row = this.store.snapshot().tokens[hash(token)];
     if (!this.validRecord(row, 'access')) throw new InvalidTokenError('Invalid token');
     return { token, clientId: row.clientId, scopes: ['parma.read'], expiresAt: row.expires / 1000,
-      resource: new URL(row.resource), extra: { subject: row.subject } };
+      resource: new URL(row.resource), extra: { subject: row.subject, performanceReport: row.performanceReport === true } };
   }
   async revokeToken(client, { token }) {
     this.checkClient(client);
