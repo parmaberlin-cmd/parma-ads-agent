@@ -2,7 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHmac, timingSafeEqual, randomBytes } = require('node:crypto');
 
-// Single process/replica store. Raw access/refresh tokens are never persisted.
+// Single-replica store. Raw access/refresh tokens are never persisted; short-lived
+// OAuth browser flows and authorization codes are persisted encrypted by the provider.
 class FileTokenStore {
   constructor(directory, integrityKey) {
     if (!path.isAbsolute(directory) || directory === path.parse(directory).root ||

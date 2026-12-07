@@ -1,4 +1,4 @@
-# Parma private MCP — implemented, disabled pending deployment/configuration
+# Parma private MCP — implemented; production connection not live-validated
 
 ## Scope and evidence (2026-09-03)
 
@@ -26,9 +26,12 @@ labels; enabled:true is NOT a live connection acceptance test.
 - Raw access/refresh tokens are returned ONLY through the OAuth token endpoint.
   Model tools never return tokens; disk stores hashes only.
 - Store: HMAC integrity, private permissions, atomic rename/fsync, exclusive write lock
-  and optimistic revision check. Missing/corrupted state or write conflict fails closed.
+  and optimistic revision check. Pending browser flows and authorization codes are
+  AES-256-GCM encrypted in the same store; access/refresh tokens remain hash-only.
+  Missing/corrupted state or write conflict fails closed.
 - Supported initial deployment: one process/replica and persistent volume.
-  Restart during sign-in requires repeating consent; issued tokens survive restart.
+  Pending sign-in, consent and authorization-code exchange survive an ordinary process
+  restart when the volume and PARMA_MCP_STORE_KEY are preserved. Issued tokens also survive.
   A crash leaving tokens.json.lock blocks writes: an operator must verify that no
   writer is running before removing that specific stale lock.
 
@@ -49,18 +52,43 @@ are not forwarded. All MCP calls require server-side authorization.
 
 ## Tests and release requirements
 
-52 targeted tests cover owner/nonce/audience/issuer/expiry, cookie/CSRF/races/replay,
+Targeted tests cover owner/nonce/audience/issuer/expiry, cookie/CSRF/races/replay,
 code/client/redirect/resource/scope binding, rotation/revocation, storage tamper/failure/
-conflicts, GET forwarding, disabled behavior, metadata, real SDK initialization/list/call
-and SDK client-secret/PKCE token exchange. Google identity/read calls are mocked.
+conflicts, restart handoff across all OAuth stages, encrypted transient-state persistence,
+GET forwarding, disabled behavior, metadata, real SDK initialization/list/call and SDK
+client-secret/PKCE token exchange. Google identity/read calls are mocked.
 
 Run npm run check, npm run check:mcp, npm run test:mcp, npm test and
 npm audit --omit=dev --audit-level=moderate. Full local suite and syntax checks passed
 on the final isolated worktree based on main, including issuer metadata. Validate CI too.
-Audit initially identified moderate qs advisories. Pinning patched qs@6.16.0 removed
-them without migrating Express 4 to 5. Latest local audit: zero findings.
+On 2026-11-22 npm audit reports 15 current dependency findings (3 high, 12 moderate).
+This OAuth-state fix does not change dependencies; triage and patch them separately
+before release rather than hiding a dependency migration inside this minimal fix.
 
 No live Google OAuth, Ads read or production connection test has passed for this MCP.
+
+## consent_session_invalid incident — 2026-11-22
+
+Verified from the failing route and offline reproduction:
+
+- The Google callback rendered the consent page. Therefore that request had already
+  passed the flow-state/cookie check, Google token and owner identity verification,
+  nonce/audience/issuer/expiry checks, and creation of a CSRF value.
+- The consent route deliberately maps every failure of its Origin/decision check and
+  every provider state/cookie/CSRF/stage/expiry check to `consent_session_invalid`.
+- In the deployed revision, pending flows and authorization codes were process-local
+  Maps. A restart or process handoff between callback and consent necessarily removed
+  the pending row and produced this exact public error. The same defect also existed
+  between authorize and callback and between consent and token exchange.
+- Offline tests retain exact Origin, cookie, CSRF, expiry, PKCE, client/resource and
+  redirect-URI checks and now pass each OAuth stage through a fresh provider/store
+  instance on the same durable directory.
+
+Not verified from available production evidence: whether the triggering event was a
+Railway restart, a second process/replica, or another consent check. The public error is
+intentionally non-diagnostic and the public health endpoint exposes neither restarts nor
+replica count. The 2026-11-22 read-only probe reports MCP enabled and configured, with
+the expected issuer and `parma.read` metadata; it is not an end-to-end acceptance test.
 
 ## Deployment sequence — operator access still required
 
@@ -102,6 +130,14 @@ credentials from old chat messages or put them in model-visible tool arguments.
 Set PARMA_MCP_ENABLED=false. This unmounts MCP/OAuth routes but retains safe health.
 Preserve the token store for diagnosis. Never delete a volume or rotate existing
 Ads/GA4 credentials to undo this connector.
+
+For the OAuth-state correction, first verify one Railway replica/process, the durable
+volume mount, and that PARMA_MCP_STATE_DIR and PARMA_MCP_STORE_KEY will remain unchanged.
+Deploy only the reviewed commit after CI. Then repeat the safe health/metadata/401 probes;
+the owner connection is the final manual acceptance step. If rollback is required, disable
+MCP first and redeploy the previous revision `44794cab200c347f75510fe155b7f981c89cdab3`.
+Keep tokens.json and its volume. The previous reader tolerates the additional `oauth`
+property but does not use it; no credential rotation or Google Ads change is required.
 
 ## Official references
 

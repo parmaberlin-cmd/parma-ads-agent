@@ -232,7 +232,11 @@ test('campaign resource bindings fail closed on customer or campaign mismatch', 
     assert.throws(() => compileOperation(action), /Required|invalid_union|invalid_type/);
     assert.throws(() => compileOperation({ ...action, campaign_resource_name: 'customers/7376153998/campaigns/99999999999' }), /campaign_resource_campaign_mismatch/);
     assert.throws(() => compileOperation({ ...action, campaign_resource_name: 'customers/9999999999/campaigns/99999999999' }), /campaign_resource_campaign_mismatch/);
-    assert.throws(() => compileOperation({ ...action, campaign_resource_name: A }), /invalid_union|invalid_string|Required/);
+    assert.throws(
+      () => compileOperation({ ...action, campaign_resource_name: A }),
+      error => error.issues?.some(issue =>
+        issue.path[0] === 'campaign_resource_name' && issue.code === 'invalid_format' && issue.format === 'regex'),
+    );
   }
   // The campaign id can never be promoted into the customer id namespace.
   const smuggled = compileOperation({ ...negative, campaign_resource_name: 'customers/23276824770/campaigns/23276824770' });

@@ -98,7 +98,7 @@ for (const identity of [{ email: 'someone-else@example.com' }, { email_verified:
   test(`rejects wrong Google identity: ${Object.keys(identity)[0]}`, async () => {
     const f = fixture(), flow = await f.begin(); f.overrideIdentity(identity);
     await assert.rejects(() => f.provider.finishGoogle(flow));
-    assert.equal(f.provider.pending.size, 0);
+    assert.equal(Object.keys(f.store.snapshot().oauth.pending).length, 0);
     assert.deepEqual(f.store.snapshot().tokens, {});
   });
 }
@@ -120,7 +120,7 @@ test('consent requires CSRF token and supports deny without issuing a grant', as
   const destination = new URL(f.provider.consent({ ...flow, csrf, approved: false }));
   assert.equal(destination.searchParams.get('error'), 'access_denied');
   assert.equal(destination.searchParams.get('code'), null);
-  assert.equal(f.provider.codes.size, 0);
+  assert.equal(Object.keys(f.store.snapshot().oauth.codes).length, 0);
 });
 test('expired sign-in and authorization codes cannot be used', async () => {
   const f = fixture(), flow = await f.begin(); f.advance(600001);
@@ -175,6 +175,47 @@ test('file store persists across restart with integrity protection and private p
   const file = path.join(directory, 'tokens.json');
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('refresh', 'access'));
   assert.throws(() => new FileTokenStore(directory, key));
+});
+
+test('OAuth flow and authorization code survive process restarts without persisting plaintext secrets', async t => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'parma-mcp-restart-'));
+  t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
+  const directory = path.join(temporary, 'mcp-auth');
+  const config = configuration({ ...environment(directory), PARMA_MCP_ADS_GA4_REPORT_ENABLED: 'true' });
+  const client = { client_id: config.clientId };
+  let googleParams;
+  const google = {
+    generateAuthUrl: params => { googleParams = params; return 'https://accounts.google.com/o/oauth2/v2/auth'; },
+    getToken: async () => ({ tokens: { id_token: 'mock-google-id-token' } }),
+    verifyIdToken: async () => ({ getPayload: () => ({
+      email: config.ownerEmail, email_verified: true, sub: 'restart-owner-subject', nonce: googleParams.nonce,
+      iss: 'https://accounts.google.com', aud: config.googleClientId, exp: Date.now() / 1000 + 3600,
+    }) }),
+  };
+  const provider = () => new ParmaOAuthProvider({ config,
+    store: new FileTokenStore(directory, config.storeKey), google });
+  let cookie;
+  await provider().authorize(client, { state: 'restart-chatgpt-state', scopes: ['parma.read'],
+    codeChallenge: challenge(verifier), redirectUri: config.redirectUri, resource: new URL(config.resource) }, {
+    cookie: (_, value) => { cookie = value; }, redirect: () => {},
+  });
+  const flow = { state: googleParams.state, cookie, code: 'mock-google-code' };
+  const { csrf, offerPerformanceReport } = await provider().finishGoogle(flow);
+  assert.equal(offerPerformanceReport, true);
+  const destination = new URL(provider().consent({ ...flow, csrf, approved: true, performanceReport: true }));
+  const code = destination.searchParams.get('code');
+  assert.equal(await provider().challengeForAuthorizationCode(client, code), challenge(verifier));
+  const tokens = await provider().exchangeAuthorizationCode(client, code, undefined,
+    config.redirectUri, new URL(config.resource));
+  const access = await provider().verifyAccessToken(tokens.access_token);
+  assert.equal(access.extra.subject, 'restart-owner-subject');
+  assert.equal(access.extra.performanceReport, true);
+  await assert.rejects(() => provider().exchangeAuthorizationCode(client, code, undefined,
+    config.redirectUri, new URL(config.resource)));
+
+  const disk = fs.readFileSync(path.join(directory, 'tokens.json'), 'utf8');
+  for (const secret of [cookie, googleParams.state, googleParams.nonce, csrf, code,
+    'restart-chatgpt-state', verifier]) assert.ok(!disk.includes(secret));
 });
 
 test('local reader enforces destination, method, parameter and response boundaries', async () => {
